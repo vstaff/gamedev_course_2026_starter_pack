@@ -1,4 +1,5 @@
 import Phaser from "phaser";
+import { track } from "../analytics";
 import {
   BULLETS,
   COLORS,
@@ -61,6 +62,8 @@ export class GameScene extends Phaser.Scene {
 
   /** Круг силового поля вокруг грибка. Виден только в упрощённом режиме при зажатом Shift. */
   private forceField!: Phaser.GameObjects.Arc;
+  /** Первое включение поля за забег уже отправлено в метрику. */
+  private forceFieldTracked = false;
 
   /** Куда Марио бежит: -1 влево, 1 вправо. */
   private marioDir = -1;
@@ -109,6 +112,7 @@ export class GameScene extends Phaser.Scene {
     this.pauseButtonLabels = [];
     this.modeButtons = [];
     this.modeButtonLabels = [];
+    this.forceFieldTracked = false;
     // Рестарт всегда начинается с первой фазы и базовыми параметрами BULLETS.
     this.phase = 1;
     this.shotInterval = BULLETS.interval;
@@ -259,6 +263,11 @@ export class GameScene extends Phaser.Scene {
     this.forceField.setVisible(isOn);
 
     if (!isOn) return;
+
+    if (!this.forceFieldTracked) {
+      this.forceFieldTracked = true;
+      track("force_field_used", { mode: this.mode ?? "unknown" });
+    }
 
     this.forceField.setPosition(this.mushroom.x, this.mushroom.y);
     this.blockBullets();
@@ -419,6 +428,11 @@ export class GameScene extends Phaser.Scene {
     this.shotInterval = PHASE2.interval;
     this.bulletSpeed = PHASE2.speed;
     this.nextShotAt = this.time.now + this.shotInterval;
+
+    track("phase2_reached", {
+      mode: this.mode ?? "unknown",
+      time: Number(this.levelTime.toFixed(1)),
+    });
 
     this.showPhaseBanner();
   }
@@ -671,6 +685,7 @@ export class GameScene extends Phaser.Scene {
     this.updateHintText();
     // Пока игрок выбирал режим, мир стоял. Отсчитываем задержку до выстрела заново.
     this.nextShotAt = this.time.now + BULLETS.firstShotAt;
+    track("game_start", { mode });
   }
 
   /** В стандартном режиме силового поля нет, поэтому и подсказка короче. */
@@ -709,6 +724,12 @@ export class GameScene extends Phaser.Scene {
   }
 
   private restartLevel(): void {
+    track("restart", {
+      mode: this.mode ?? "unknown",
+      from: this.state,
+      time: Number(this.levelTime.toFixed(1)),
+    });
+
     this.setPauseMenuVisible(false);
     // Перезапуск создаёт сцену заново, поэтому замороженный мир надо сначала разбудить.
     this.physics.world.resume();
@@ -872,6 +893,11 @@ export class GameScene extends Phaser.Scene {
     this.state = "won";
     this.bestTime = Math.min(this.bestTime, this.levelTime);
     this.forceField.setVisible(false);
+    track("game_win", {
+      mode: this.mode ?? "unknown",
+      time: Number(this.levelTime.toFixed(1)),
+      attempts: this.attempts,
+    });
 
     // Грибок отскакивает от макушки. Скорость задаётся после разведения тел,
     // поэтому её не затрёт физика этого же кадра.
@@ -908,6 +934,12 @@ export class GameScene extends Phaser.Scene {
     this.state = "dead";
     this.attempts += 1;
     this.forceField.setVisible(false);
+    track("game_over", {
+      mode: this.mode ?? "unknown",
+      time: Number(this.levelTime.toFixed(1)),
+      attempts: this.attempts,
+      phase: this.phase,
+    });
 
     this.mushroom.setVelocity(0, 0);
     this.mushroomBody.setAllowGravity(false);
