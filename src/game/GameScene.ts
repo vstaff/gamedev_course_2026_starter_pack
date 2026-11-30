@@ -1,8 +1,10 @@
-import Phaser from 'phaser';
+import Phaser from "phaser";
 import {
   BULLETS,
   COLORS,
+  FORCE_FIELD,
   MARIO,
+  MODE_SELECT,
   MUSHROOM,
   PAUSE,
   PHASE2,
@@ -12,15 +14,17 @@ import {
   VIEW_WIDTH,
   WORLD_HEIGHT,
   WORLD_WIDTH,
-} from './constants';
-import { TEXTURES, createGameTextures } from './textures';
+} from "./constants";
+import { TEXTURES, createGameTextures } from "./textures";
 
-type PlayState = 'playing' | 'paused' | 'dead' | 'won';
+type PlayState = "menu" | "playing" | "paused" | "dead" | "won";
+/** Режим выбирается только в стартовом меню и не меняется до конца забега. */
+type GameMode = "standard" | "simplified";
 
 const HUD_STYLE: Phaser.Types.GameObjects.Text.TextStyle = {
-  fontFamily: 'system-ui, sans-serif',
-  fontSize: '20px',
-  color: '#ffffff',
+  fontFamily: "system-ui, sans-serif",
+  fontSize: "20px",
+  color: "#ffffff",
 };
 
 /**
@@ -36,8 +40,10 @@ export class GameScene extends Phaser.Scene {
   /** Лучшее время победы в секундах. Переживает restart. */
   private bestTime = Number.POSITIVE_INFINITY;
 
-  private state: PlayState = 'playing';
+  private state: PlayState = "menu";
   private levelTime = 0;
+  /** Режим текущего забега. null — игрок ещё не выбрал его в меню. */
+  private mode: GameMode | null = null;
 
   private mushroom!: Phaser.Physics.Arcade.Sprite;
   private mario!: Phaser.Physics.Arcade.Sprite;
@@ -48,7 +54,13 @@ export class GameScene extends Phaser.Scene {
   private bullets!: Phaser.Physics.Arcade.Group;
 
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
-  private keys!: Record<'left' | 'right' | 'up' | 'jump' | 'escape', Phaser.Input.Keyboard.Key>;
+  private keys!: Record<
+    "left" | "right" | "up" | "jump" | "escape" | "shield",
+    Phaser.Input.Keyboard.Key
+  >;
+
+  /** Круг силового поля вокруг грибка. Виден только в упрощённом режиме при зажатом Shift. */
+  private forceField!: Phaser.GameObjects.Arc;
 
   /** Куда Марио бежит: -1 влево, 1 вправо. */
   private marioDir = -1;
@@ -76,17 +88,27 @@ export class GameScene extends Phaser.Scene {
   private pauseButtons: Phaser.GameObjects.Rectangle[] = [];
   private pauseButtonLabels: Phaser.GameObjects.Text[] = [];
 
+  /** Стартовое меню выбора режима. */
+  private modeDim!: Phaser.GameObjects.Rectangle;
+  private modeTitle!: Phaser.GameObjects.Text;
+  private modeHint!: Phaser.GameObjects.Text;
+  private modeButtons: Phaser.GameObjects.Rectangle[] = [];
+  private modeButtonLabels: Phaser.GameObjects.Text[] = [];
+
   constructor() {
-    super('GameScene');
+    super("GameScene");
   }
 
   init(): void {
-    this.state = 'playing';
+    this.state = "menu";
+    this.mode = null;
     this.levelTime = 0;
     this.marioDir = -1;
     this.platforms = [];
     this.pauseButtons = [];
     this.pauseButtonLabels = [];
+    this.modeButtons = [];
+    this.modeButtonLabels = [];
     // Рестарт всегда начинается с первой фазы и базовыми параметрами BULLETS.
     this.phase = 1;
     this.shotInterval = BULLETS.interval;
@@ -101,37 +123,55 @@ export class GameScene extends Phaser.Scene {
 
     this.buildLevel();
     this.createActors();
+    this.createForceField();
     this.createBullets();
     this.createInput();
     this.createHud();
     this.createPauseMenu();
+    this.createModeMenu();
     this.createPhaseBanner();
 
     this.physics.add.collider(this.mushroom, this.platforms);
     this.physics.add.collider(this.mario, this.platforms);
     // Марио твёрдый: грибок не проходит сквозь него.
     // Этот же коллайдер ловит и приземление сверху — см. onMarioTouch().
-    this.physics.add.collider(this.mushroom, this.mario, this.onMarioTouch, undefined, this);
-    this.physics.add.overlap(this.mushroom, this.bullets, this.onBulletHit, undefined, this);
+    this.physics.add.collider(
+      this.mushroom,
+      this.mario,
+      this.onMarioTouch,
+      undefined,
+      this,
+    );
+    this.physics.add.overlap(
+      this.mushroom,
+      this.bullets,
+      this.onBulletHit,
+      undefined,
+      this,
+    );
 
     this.cameras.main.setBounds(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
     this.cameras.main.startFollow(this.mushroom, true, 0.12, 0.12);
 
-    this.nextShotAt = this.time.now + BULLETS.firstShotAt;
-    this.input.keyboard?.on('keydown-R', this.restartLevel, this);
+    this.input.keyboard?.on("keydown-R", this.restartLevel, this);
     // Esc зарегистрирован в addKeys, поэтому событие срабатывает один раз
     // за нажатие, а не на автоповторе зажатой клавиши.
-    this.input.keyboard?.on('keydown-ESC', this.togglePause, this);
+    this.input.keyboard?.on("keydown-ESC", this.togglePause, this);
+
+    // До выбора режима мир стоит на месте: Марио не бегает и не стреляет.
+    this.physics.world.pause();
+    this.setModeMenuVisible(true);
   }
 
   update(_time: number, delta: number): void {
-    if (this.state !== 'playing') return;
+    if (this.state !== "playing") return;
 
     this.levelTime += delta / 1000;
     if (this.phase === 1 && this.levelTime >= PHASE2.threshold) {
       this.enterPhase2();
     }
     this.updateMushroom();
+    this.updateForceField();
     this.updateMario();
     this.updateShooting();
     this.recycleBullets();
@@ -144,7 +184,13 @@ export class GameScene extends Phaser.Scene {
   private buildLevel(): void {
     for (const rect of SOLID_RECTS) {
       const platform = this.add
-        .rectangle(rect.x + rect.width / 2, rect.y + rect.height / 2, rect.width, rect.height, COLORS[rect.kind])
+        .rectangle(
+          rect.x + rect.width / 2,
+          rect.y + rect.height / 2,
+          rect.width,
+          rect.height,
+          COLORS[rect.kind],
+        )
         .setStrokeStyle(2, COLORS[`${rect.kind}Edge`]);
 
       // Статическое тело берёт размеры из прямоугольника.
@@ -154,17 +200,85 @@ export class GameScene extends Phaser.Scene {
   }
 
   private createActors(): void {
-    this.mushroom = this.physics.add.sprite(MUSHROOM.start.x, MUSHROOM.start.y, TEXTURES.mushroom);
+    this.mushroom = this.physics.add.sprite(
+      MUSHROOM.start.x,
+      MUSHROOM.start.y,
+      TEXTURES.mushroom,
+    );
     this.mushroomBody = this.mushroom.body as Phaser.Physics.Arcade.Body;
-    this.mushroomBody.setSize(MUSHROOM.bodySize.width, MUSHROOM.bodySize.height, true);
+    this.mushroomBody.setSize(
+      MUSHROOM.bodySize.width,
+      MUSHROOM.bodySize.height,
+      true,
+    );
     this.mushroom.setMaxVelocity(MUSHROOM.speed, MUSHROOM.maxFallSpeed);
     this.mushroom.setDragX(MUSHROOM.drag);
+    // Невидимые границы мира: за края уровня грибок выйти не может.
+    this.mushroom.setCollideWorldBounds(true);
 
-    this.mario = this.physics.add.sprite(MARIO.start.x, MARIO.start.y, TEXTURES.mario);
+    this.mario = this.physics.add.sprite(
+      MARIO.start.x,
+      MARIO.start.y,
+      TEXTURES.mario,
+    );
     this.marioBody = this.mario.body as Phaser.Physics.Arcade.Body;
     this.marioBody.setSize(MARIO.bodySize.width, MARIO.bodySize.height, true);
     // Марио тяжелее грибка, поэтому от напора не сдвигается.
     this.mario.setMass(4);
+  }
+
+  /**
+   * Круг силового поля. Он не часть физики: позицию ему каждый кадр
+   * выставляет updateForceField(), а пули гасит проверка расстояния.
+   */
+  private createForceField(): void {
+    this.forceField = this.add
+      .circle(
+        0,
+        0,
+        FORCE_FIELD.radius,
+        FORCE_FIELD.fillColor,
+        FORCE_FIELD.fillAlpha,
+      )
+      .setStrokeStyle(
+        FORCE_FIELD.strokeWidth,
+        FORCE_FIELD.strokeColor,
+        FORCE_FIELD.strokeAlpha,
+      )
+      .setVisible(false);
+  }
+
+  /** Поле есть только в упрощённом режиме и только пока зажат Shift. */
+  private isForceFieldOn(): boolean {
+    return this.mode === "simplified" && this.keys.shield.isDown;
+  }
+
+  /** Показывает поле вокруг грибка и не даёт пулям долететь до него. */
+  private updateForceField(): void {
+    const isOn = this.isForceFieldOn();
+    this.forceField.setVisible(isOn);
+
+    if (!isOn) return;
+
+    this.forceField.setPosition(this.mushroom.x, this.mushroom.y);
+    this.blockBullets();
+  }
+
+  /** Пули, попавшие в поле, гаснут, так и не задев грибок. */
+  private blockBullets(): void {
+    for (const child of this.bullets.getChildren()) {
+      const bullet = child as Phaser.Physics.Arcade.Sprite;
+      if (!bullet.active) continue;
+
+      const distance = Phaser.Math.Distance.Between(
+        bullet.x,
+        bullet.y,
+        this.forceField.x,
+        this.forceField.y,
+      );
+      if (distance <= FORCE_FIELD.radius)
+        bullet.setActive(false).setVisible(false);
+    }
   }
 
   /**
@@ -182,7 +296,7 @@ export class GameScene extends Phaser.Scene {
 
   private createInput(): void {
     if (!this.input.keyboard) {
-      throw new Error('Keyboard input is unavailable.');
+      throw new Error("Keyboard input is unavailable.");
     }
 
     this.cursors = this.input.keyboard.createCursorKeys();
@@ -191,36 +305,60 @@ export class GameScene extends Phaser.Scene {
       right: Phaser.Input.Keyboard.KeyCodes.D,
       up: Phaser.Input.Keyboard.KeyCodes.W,
       jump: Phaser.Input.Keyboard.KeyCodes.SPACE,
+      // Удержание Shift включает силовое поле вокруг грибка.
+      shield: Phaser.Input.Keyboard.KeyCodes.SHIFT,
       // Esc нужен зарегистрированным, чтобы событие keydown-ESC срабатывало
       // один раз за нажатие, а не на автоповторе.
       escape: Phaser.Input.Keyboard.KeyCodes.ESC,
-    }) as Record<'left' | 'right' | 'up' | 'jump' | 'escape', Phaser.Input.Keyboard.Key>;
+    }) as Record<
+      "left" | "right" | "up" | "jump" | "escape" | "shield",
+      Phaser.Input.Keyboard.Key
+    >;
   }
 
   private createHud(): void {
     // setScrollFactor(0) прикрепляет объект к экрану: камера едет по уровню,
     // а HUD остаётся на месте.
-    this.statsText = this.add.text(24, 20, '', HUD_STYLE).setScrollFactor(0);
+    this.statsText = this.add.text(24, 20, "", HUD_STYLE).setScrollFactor(0);
     this.hintText = this.add
-      .text(24, VIEW_HEIGHT - 44, 'A / D — бег, W или пробел — прыжок, R — начать заново, Esc — пауза', {
-        ...HUD_STYLE,
-        fontSize: '16px',
-        color: '#e2e8f0',
-      })
+      .text(
+        24,
+        VIEW_HEIGHT - 44,
+        "A / D — бег, W или пробел — прыжок, Shift — силовое поле, R — начать заново, Esc — пауза",
+        {
+          ...HUD_STYLE,
+          fontSize: "16px",
+          color: "#e2e8f0",
+        },
+      )
       .setScrollFactor(0)
       .setAlpha(0.85);
 
     this.overlayDim = this.add
-      .rectangle(VIEW_WIDTH / 2, VIEW_HEIGHT / 2, VIEW_WIDTH, VIEW_HEIGHT, 0x0f172a, 0.72)
+      .rectangle(
+        VIEW_WIDTH / 2,
+        VIEW_HEIGHT / 2,
+        VIEW_WIDTH,
+        VIEW_HEIGHT,
+        0x0f172a,
+        0.72,
+      )
       .setScrollFactor(0)
       .setVisible(false);
     this.overlayTitle = this.add
-      .text(VIEW_WIDTH / 2, VIEW_HEIGHT / 2 - 24, '', { ...HUD_STYLE, fontSize: '48px' })
+      .text(VIEW_WIDTH / 2, VIEW_HEIGHT / 2 - 24, "", {
+        ...HUD_STYLE,
+        fontSize: "48px",
+      })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setVisible(false);
     this.overlayHint = this.add
-      .text(VIEW_WIDTH / 2, VIEW_HEIGHT / 2 + 44, '', { ...HUD_STYLE, fontSize: '20px', color: '#fde047' })
+      .text(VIEW_WIDTH / 2, VIEW_HEIGHT / 2 + 44, "", {
+        ...HUD_STYLE,
+        fontSize: "20px",
+        color: "#fde047",
+      })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setVisible(false);
@@ -230,8 +368,12 @@ export class GameScene extends Phaser.Scene {
   }
 
   private updateHud(): void {
-    const best = Number.isFinite(this.bestTime) ? `   рекорд: ${this.bestTime.toFixed(1)} с` : '';
-    this.statsText.setText(`Попыток: ${this.attempts}   время: ${this.levelTime.toFixed(1)} с${best}`);
+    const best = Number.isFinite(this.bestTime)
+      ? `   рекорд: ${this.bestTime.toFixed(1)} с`
+      : "";
+    this.statsText.setText(
+      `Попыток: ${this.attempts}   время: ${this.levelTime.toFixed(1)} с${best}`,
+    );
   }
 
   // ---------------------------------------------------------------- фаза 2
@@ -245,12 +387,12 @@ export class GameScene extends Phaser.Scene {
       .text(VIEW_WIDTH / 2, VIEW_HEIGHT / 2 - 40, PHASE2.bannerTitle, {
         ...HUD_STYLE,
         fontSize: PHASE2.bannerTitleFontSize,
-        color: '#fde047',
+        color: "#fde047",
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(5)
-      .setShadow(0, 4, '#0f172a', 10)
+      .setShadow(0, 4, "#0f172a", 10)
       .setAlpha(0)
       .setVisible(false);
 
@@ -258,12 +400,12 @@ export class GameScene extends Phaser.Scene {
       .text(VIEW_WIDTH / 2, VIEW_HEIGHT / 2 + 30, PHASE2.bannerHint, {
         ...HUD_STYLE,
         fontSize: PHASE2.bannerHintFontSize,
-        color: '#f8fafc',
+        color: "#f8fafc",
       })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(5)
-      .setShadow(0, 3, '#0f172a', 8)
+      .setShadow(0, 3, "#0f172a", 8)
       .setAlpha(0)
       .setVisible(false);
   }
@@ -294,9 +436,11 @@ export class GameScene extends Phaser.Scene {
       alpha: 1,
       scale: 1,
       duration: PHASE2.bannerFadeIn,
-      ease: 'Quad.easeOut',
+      ease: "Quad.easeOut",
       onComplete: () => {
-        this.time.delayedCall(PHASE2.notifyDuration, () => this.hidePhaseBanner());
+        this.time.delayedCall(PHASE2.notifyDuration, () =>
+          this.hidePhaseBanner(),
+        );
       },
     });
   }
@@ -306,7 +450,7 @@ export class GameScene extends Phaser.Scene {
       targets: [this.phaseBannerTitle, this.phaseBannerHint],
       alpha: 0,
       duration: PHASE2.bannerFadeOut,
-      ease: 'Quad.easeIn',
+      ease: "Quad.easeIn",
       onComplete: () => {
         this.phaseBannerTitle.setVisible(false);
         this.phaseBannerHint.setVisible(false);
@@ -323,7 +467,14 @@ export class GameScene extends Phaser.Scene {
    */
   private createPauseMenu(): void {
     this.pauseDim = this.add
-      .rectangle(VIEW_WIDTH / 2, VIEW_HEIGHT / 2, VIEW_WIDTH, VIEW_HEIGHT, PAUSE.dimColor, PAUSE.dimAlpha)
+      .rectangle(
+        VIEW_WIDTH / 2,
+        VIEW_HEIGHT / 2,
+        VIEW_WIDTH,
+        VIEW_HEIGHT,
+        PAUSE.dimColor,
+        PAUSE.dimAlpha,
+      )
       .setScrollFactor(0)
       .setDepth(10)
       .setVisible(false);
@@ -341,8 +492,12 @@ export class GameScene extends Phaser.Scene {
     const resumeY = VIEW_HEIGHT / 2 + PAUSE.firstButtonOffsetY;
     const restartY = resumeY + PAUSE.buttonHeight + PAUSE.buttonGap;
 
-    this.createPauseButton(VIEW_WIDTH / 2, resumeY, 'Resume', () => this.resumeGame());
-    this.createPauseButton(VIEW_WIDTH / 2, restartY, 'Restart', () => this.restartLevel());
+    this.createPauseButton(VIEW_WIDTH / 2, resumeY, "Resume", () =>
+      this.resumeGame(),
+    );
+    this.createPauseButton(VIEW_WIDTH / 2, restartY, "Restart", () =>
+      this.restartLevel(),
+    );
 
     this.pauseHint = this.add
       .text(VIEW_WIDTH / 2, restartY + PAUSE.hintOffsetY, PAUSE.hint, {
@@ -357,7 +512,30 @@ export class GameScene extends Phaser.Scene {
   }
 
   /** Кнопка меню паузы: подложка + подпись, клик по подложке. */
-  private createPauseButton(x: number, y: number, label: string, onClick: () => void): void {
+  private createPauseButton(
+    x: number,
+    y: number,
+    label: string,
+    onClick: () => void,
+  ): void {
+    const { background, text } = this.createMenuButton(x, y, label, onClick);
+    this.pauseButtons.push(background);
+    this.pauseButtonLabels.push(text);
+  }
+
+  /**
+   * Общая кнопка для меню паузы и меню выбора режима: те же цвета и поведение.
+   * Видимостью управляют setPauseMenuVisible() и setModeMenuVisible().
+   */
+  private createMenuButton(
+    x: number,
+    y: number,
+    label: string,
+    onClick: () => void,
+  ): {
+    background: Phaser.GameObjects.Rectangle;
+    text: Phaser.GameObjects.Text;
+  } {
     const background = this.add
       .rectangle(x, y, PAUSE.buttonWidth, PAUSE.buttonHeight, PAUSE.buttonColor)
       .setStrokeStyle(2, PAUSE.buttonEdge)
@@ -367,24 +545,27 @@ export class GameScene extends Phaser.Scene {
       .setInteractive({ useHandCursor: true });
 
     const text = this.add
-      .text(x, y, label, { ...HUD_STYLE, fontSize: PAUSE.labelFontSize, color: PAUSE.labelColor })
+      .text(x, y, label, {
+        ...HUD_STYLE,
+        fontSize: PAUSE.labelFontSize,
+        color: PAUSE.labelColor,
+      })
       .setOrigin(0.5)
       .setScrollFactor(0)
       .setDepth(12)
       .setVisible(false);
 
-    background.on('pointerover', () => {
+    background.on("pointerover", () => {
       background.setStrokeStyle(2, PAUSE.buttonHoverEdge);
       text.setColor(PAUSE.hoverLabelColor);
     });
-    background.on('pointerout', () => {
+    background.on("pointerout", () => {
       background.setStrokeStyle(2, PAUSE.buttonEdge);
       text.setColor(PAUSE.labelColor);
     });
-    background.on('pointerdown', onClick);
+    background.on("pointerdown", onClick);
 
-    this.pauseButtons.push(background);
-    this.pauseButtonLabels.push(text);
+    return { background, text };
   }
 
   private setPauseMenuVisible(visible: boolean): void {
@@ -396,24 +577,130 @@ export class GameScene extends Phaser.Scene {
     for (const label of this.pauseButtonLabels) label.setVisible(visible);
   }
 
+  // ------------------------------------------------------- выбор режима
+
+  /**
+   * Стартовое меню: выбор режима до начала забега.
+   * Пока оно открыто, мир на паузе, а состояние сцены — 'menu'.
+   */
+  private createModeMenu(): void {
+    this.modeDim = this.add
+      .rectangle(
+        VIEW_WIDTH / 2,
+        VIEW_HEIGHT / 2,
+        VIEW_WIDTH,
+        VIEW_HEIGHT,
+        PAUSE.dimColor,
+        PAUSE.dimAlpha,
+      )
+      .setScrollFactor(0)
+      .setDepth(10)
+      .setVisible(false);
+
+    this.modeTitle = this.add
+      .text(
+        VIEW_WIDTH / 2,
+        VIEW_HEIGHT / 2 + MODE_SELECT.titleOffsetY,
+        MODE_SELECT.title,
+        {
+          ...HUD_STYLE,
+          fontSize: MODE_SELECT.titleFontSize,
+        },
+      )
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(11)
+      .setVisible(false);
+
+    const standardY = VIEW_HEIGHT / 2 + MODE_SELECT.firstButtonOffsetY;
+    const simplifiedY = standardY + PAUSE.buttonHeight + PAUSE.buttonGap;
+
+    this.createModeButton(VIEW_WIDTH / 2, standardY, "Standard", () =>
+      this.startGame("standard"),
+    );
+    this.createModeButton(VIEW_WIDTH / 2, simplifiedY, "Simplified", () =>
+      this.startGame("simplified"),
+    );
+
+    this.modeHint = this.add
+      .text(
+        VIEW_WIDTH / 2,
+        simplifiedY + MODE_SELECT.hintOffsetY,
+        MODE_SELECT.hint,
+        {
+          ...HUD_STYLE,
+          fontSize: MODE_SELECT.hintFontSize,
+          color: MODE_SELECT.hintColor,
+        },
+      )
+      .setOrigin(0.5)
+      .setScrollFactor(0)
+      .setDepth(11)
+      .setVisible(false);
+  }
+
+  private createModeButton(
+    x: number,
+    y: number,
+    label: string,
+    onClick: () => void,
+  ): void {
+    const { background, text } = this.createMenuButton(x, y, label, onClick);
+    this.modeButtons.push(background);
+    this.modeButtonLabels.push(text);
+  }
+
+  private setModeMenuVisible(visible: boolean): void {
+    this.modeDim.setVisible(visible);
+    this.modeTitle.setVisible(visible);
+    this.modeHint.setVisible(visible);
+
+    for (const button of this.modeButtons) button.setVisible(visible);
+    for (const label of this.modeButtonLabels) label.setVisible(visible);
+  }
+
+  /**
+   * Запускает забег в выбранном режиме. Вызывается только из стартового меню,
+   * поэтому сменить режим посреди игры нельзя: для этого нужен Restart.
+   */
+  private startGame(mode: GameMode): void {
+    this.mode = mode;
+    this.state = "playing";
+    this.setModeMenuVisible(false);
+    this.physics.world.resume();
+    this.updateHintText();
+    // Пока игрок выбирал режим, мир стоял. Отсчитываем задержку до выстрела заново.
+    this.nextShotAt = this.time.now + BULLETS.firstShotAt;
+  }
+
+  /** В стандартном режиме силового поля нет, поэтому и подсказка короче. */
+  private updateHintText(): void {
+    const fieldHint =
+      this.mode === "simplified" ? "Shift — силовое поле, " : "";
+    this.hintText.setText(
+      `A / D — бег, W или пробел — прыжок, ${fieldHint}R — начать заново, Esc — пауза`,
+    );
+  }
+
   /** Esc: открыть меню паузы или, наоборот, продолжить игру. */
   private togglePause(): void {
-    if (this.state === 'playing') {
+    if (this.state === "playing") {
       this.pauseGame();
-    } else if (this.state === 'paused') {
+    } else if (this.state === "paused") {
       this.resumeGame();
     }
   }
 
   private pauseGame(): void {
-    this.state = 'paused';
+    this.state = "paused";
     // Мир замирает на месте: физика, пули и Марио ждут, пока игрок вернётся.
     this.physics.world.pause();
+    this.forceField.setVisible(false);
     this.setPauseMenuVisible(true);
   }
 
   private resumeGame(): void {
-    this.state = 'playing';
+    this.state = "playing";
     this.physics.world.resume();
     this.setPauseMenuVisible(false);
     // Пока шла пауза, время сцены продолжало идти. Сдвигаем следующий выстрел,
@@ -425,7 +712,7 @@ export class GameScene extends Phaser.Scene {
     this.setPauseMenuVisible(false);
     // Перезапуск создаёт сцену заново, поэтому замороженный мир надо сначала разбудить.
     this.physics.world.resume();
-    this.state = 'playing';
+    this.state = "playing";
     this.scene.restart();
   }
 
@@ -447,7 +734,9 @@ export class GameScene extends Phaser.Scene {
 
     // Короткий прыжок: отпустил кнопку на лету — срезали остаток высоты.
     if (this.isJumpReleased() && this.mushroomBody.velocity.y < 0) {
-      this.mushroom.setVelocityY(this.mushroomBody.velocity.y * MUSHROOM.jumpCut);
+      this.mushroom.setVelocityY(
+        this.mushroomBody.velocity.y * MUSHROOM.jumpCut,
+      );
     }
   }
 
@@ -481,14 +770,20 @@ export class GameScene extends Phaser.Scene {
     if (this.mario.x >= WORLD_WIDTH - MARIO.edgeMargin) direction = -1;
 
     this.marioDir = direction;
-    this.mario.setVelocityX(direction * (isFleeing ? MARIO.fleeSpeed : MARIO.patrolSpeed));
+    this.mario.setVelocityX(
+      direction * (isFleeing ? MARIO.fleeSpeed : MARIO.patrolSpeed),
+    );
     this.mario.setFlipX(direction < 0);
 
     const isOnGround = this.marioBody.blocked.down;
     const hitStep = this.marioBody.blocked.left || this.marioBody.blocked.right;
     const isPanicked = isFleeing && distance < MARIO.panicDistance;
 
-    if (isOnGround && (hitStep || isPanicked) && this.time.now >= this.marioNextJumpAt) {
+    if (
+      isOnGround &&
+      (hitStep || isPanicked) &&
+      this.time.now >= this.marioNextJumpAt
+    ) {
       this.mario.setVelocityY(MARIO.jumpVelocity);
       this.marioNextJumpAt = this.time.now + MARIO.jumpCooldown;
     }
@@ -504,9 +799,12 @@ export class GameScene extends Phaser.Scene {
   }
 
   private shoot(): void {
-    const bullet = this.bullets.getFirstDead(true, 0, 0, TEXTURES.bullet) as
-      | Phaser.Physics.Arcade.Sprite
-      | null;
+    const bullet = this.bullets.getFirstDead(
+      true,
+      0,
+      0,
+      TEXTURES.bullet,
+    ) as Phaser.Physics.Arcade.Sprite | null;
 
     if (!bullet) return;
 
@@ -516,7 +814,8 @@ export class GameScene extends Phaser.Scene {
 
     // Пуля летит по прямой в сторону грибка на момент выстрела.
     const angle =
-      Phaser.Math.Angle.Between(x, y, this.mushroom.x, this.mushroom.y) * Phaser.Math.RAD_TO_DEG;
+      Phaser.Math.Angle.Between(x, y, this.mushroom.x, this.mushroom.y) *
+      Phaser.Math.RAD_TO_DEG;
     const velocity = this.physics.velocityFromAngle(angle, this.bulletSpeed);
 
     bullet.setActive(true).setVisible(true).setPosition(x, y);
@@ -541,6 +840,9 @@ export class GameScene extends Phaser.Scene {
   }
 
   private onBulletHit(): void {
+    // Пока поле включено, попадание не убивает: пулю гасит blockBullets().
+    if (this.isForceFieldOn()) return;
+
     this.lose();
   }
 
@@ -552,10 +854,14 @@ export class GameScene extends Phaser.Scene {
    * а тот, кто подошёл сбоку, остаётся с ним на одной высоте.
    */
   private onMarioTouch(): void {
-    if (this.state !== 'playing') return;
+    if (this.state !== "playing") return;
+
+    // С включённым полем Марио не победить: коллайдер просто не пускает сквозь него.
+    if (this.isForceFieldOn()) return;
 
     const isAbove = this.mushroomBody.center.y < this.marioBody.center.y;
-    const isOnHead = this.mushroomBody.bottom - this.marioBody.top <= STOMP.tolerance;
+    const isOnHead =
+      this.mushroomBody.bottom - this.marioBody.top <= STOMP.tolerance;
 
     if (isAbove && isOnHead) this.win();
   }
@@ -563,13 +869,16 @@ export class GameScene extends Phaser.Scene {
   // ------------------------------------------------------------- финалы
 
   private win(): void {
-    this.state = 'won';
+    this.state = "won";
     this.bestTime = Math.min(this.bestTime, this.levelTime);
+    this.forceField.setVisible(false);
 
     // Грибок отскакивает от макушки. Скорость задаётся после разведения тел,
     // поэтому её не затрёт физика этого же кадра.
     this.mushroom.setVelocityY(STOMP.bounceVelocity);
-    this.mushroom.setVelocityX(Math.sign(this.mushroom.x - this.mario.x) * STOMP.pushVelocity);
+    this.mushroom.setVelocityX(
+      Math.sign(this.mushroom.x - this.mario.x) * STOMP.pushVelocity,
+    );
 
     this.marioBody.checkCollision.none = true;
     this.mario.setVelocity(0, 0);
@@ -581,20 +890,24 @@ export class GameScene extends Phaser.Scene {
       y: this.mario.y + 260,
       alpha: 0,
       duration: 750,
-      ease: 'Quad.easeIn',
+      ease: "Quad.easeIn",
       onComplete: () => this.mario.setActive(false).setVisible(false),
     });
 
-    this.showOverlay('МАРИО ПОВЕРЖЕН', `${this.levelTime.toFixed(1)} с   ·   R — сыграть ещё раз`);
+    this.showOverlay(
+      "МАРИО ПОВЕРЖЕН",
+      `${this.levelTime.toFixed(1)} с   ·   R — выбрать режим`,
+    );
   }
 
   private lose(): void {
     // Проверка обязательна: пересечение с пулями срабатывает каждый физический шаг,
     // пока грибок стоит в луче. Без неё одна смерть считалась бы десятками.
-    if (this.state !== 'playing') return;
+    if (this.state !== "playing") return;
 
-    this.state = 'dead';
+    this.state = "dead";
     this.attempts += 1;
+    this.forceField.setVisible(false);
 
     this.mushroom.setVelocity(0, 0);
     this.mushroomBody.setAllowGravity(false);
@@ -602,10 +915,15 @@ export class GameScene extends Phaser.Scene {
     this.cameras.main.shake(260, 0.008);
 
     for (const child of this.bullets.getChildren()) {
-      (child as Phaser.Physics.Arcade.Sprite).setActive(false).setVisible(false);
+      (child as Phaser.Physics.Arcade.Sprite)
+        .setActive(false)
+        .setVisible(false);
     }
 
-    this.showOverlay('ТЫ ПРОИГРАЛ', `Попыток: ${this.attempts}   ·   R — начать заново`);
+    this.showOverlay(
+      "ТЫ ПРОИГРАЛ",
+      `Попыток: ${this.attempts}   ·   R — выбрать режим`,
+    );
   }
 
   private showOverlay(title: string, hint: string): void {

@@ -121,6 +121,21 @@ export const MARIO = {
   bodySize: { width: 28, height: 44 },
 } as const;
 
+/**
+ * Силовое поле: включается, пока игрок держит Shift.
+ * Поле гасит пули, но не даёт победить Марио, пока оно включено.
+ */
+export const FORCE_FIELD = {
+  /** Радиус круглой области вокруг грибка. */
+  radius: 40,
+  /** Светло-красная полупрозрачная заливка и обводка. */
+  fillColor: 0xff6b6b,
+  fillAlpha: 0.22,
+  strokeColor: 0xff8a8a,
+  strokeAlpha: 0.9,
+  strokeWidth: 3,
+} as const;
+
 export const BULLETS = {
   /** Больше пуль одновременно летать не будет — взятые из пула переиспользуются. */
   maxSize: 12,
@@ -160,6 +175,21 @@ export const PAUSE = {
   hintOffsetY: 76,
 } as const;
 
+/**
+ * Стартовое меню выбора режима. Оформлено как меню паузы,
+ * но показывается при запуске и после Restart.
+ */
+export const MODE_SELECT = {
+  title: "SELECT MODE",
+  titleFontSize: "56px",
+  titleOffsetY: -140,
+  firstButtonOffsetY: -20,
+  hint: "Standard — без силового поля   ·   Simplified — с силовым полем",
+  hintFontSize: "18px",
+  hintColor: "#94a3b8",
+  hintOffsetY: 96,
+} as const;
+
 export const STOMP = {
   /** Столько пикселей допускается между подошвой грибка и головой Марио. */
   tolerance: 18,
@@ -180,10 +210,10 @@ export const PHASE2 = {
   interval: 900,
   speed: 540,
   /** Баннер по центру экрана, который сообщает о смене фазы. */
-  bannerTitle: 'ФАЗА 2',
-  bannerHint: 'Пули чаще и быстрее',
-  bannerTitleFontSize: '72px',
-  bannerHintFontSize: '24px',
+  bannerTitle: "ФАЗА 2",
+  bannerHint: "Пули чаще и быстрее",
+  bannerTitleFontSize: "72px",
+  bannerHintFontSize: "24px",
   /** Сколько миллисекунд баннер полностью виден. */
   notifyDuration: 2000,
   /** Длительность появления и исчезновения баннера. */
